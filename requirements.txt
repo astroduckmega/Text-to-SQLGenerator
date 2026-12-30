@@ -1,0 +1,9 @@
+streamlit>=1.38.0
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+python-dotenv>=1.0.1
+groq>=0.18.0
+sqlglot>=25.0.0
+redis>=5.0.0
+langfuse>=3.0.0
+pytest>=8.0.0

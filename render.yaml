@@ -1,0 +1,64 @@
+services:
+  - type: web
+    name: text-to-sql-generator
+    runtime: python
+    plan: free
+    region: oregon
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
+    healthCheckPath: /_stcore/health
+    autoDeploy: true
+    envVars:
+      # Python runtime
+      - key: PYTHON_VERSION
+        value: 3.12.8
+
+      # LLM (Groq)
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: LLM_TIMEOUT_SECONDS
+        value: "30"
+      - key: LLM_MAX_RETRIES
+        value: "1"
+      - key: LLM_TEMPERATURE
+        value: "0.0"
+      - key: LLM_REASONING_EFFORT
+        value: medium
+
+      # App defaults
+      - key: DEFAULT_SQL_DIALECT
+        value: postgres
+      - key: PROMPT_VERSION
+        value: text_to_sql_v1
+      - key: RESPONSE_SCHEMA_VERSION
+        value: v1
+      - key: MAX_SCHEMA_CHARS
+        value: "12000"
+      - key: MAX_QUESTION_CHARS
+        value: "1000"
+
+      # Upstash Redis (set rediss:// URL in Render Dashboard)
+      - key: REDIS_ENABLED
+        value: "true"
+      - key: REDIS_URL
+        sync: false
+      - key: REDIS_CACHE_TTL_SECONDS
+        value: "3600"
+      - key: REDIS_SOCKET_TIMEOUT_SECONDS
+        value: "5.0"
+
+      # Langfuse Cloud (US region)
+      - key: LANGFUSE_ENABLED
+        value: "true"
+      - key: LANGFUSE_PUBLIC_KEY
+        sync: false
+      - key: LANGFUSE_SECRET_KEY
+        sync: false
+      - key: LANGFUSE_BASE_URL
+        value: https://us.cloud.langfuse.com
+      - key: LANGFUSE_CAPTURE_CONTENT
+        value: "false"
