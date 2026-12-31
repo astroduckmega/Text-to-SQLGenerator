@@ -24,6 +24,7 @@ class InternalStatus(str, Enum):
     BLOCKED_INJECTION = "blocked_injection"
     SQL_POLICY_VIOLATION = "sql_policy_violation"
     VALIDATION_FAILED = "validation_failed"
+    RATE_LIMITED = "rate_limited"
     LLM_ERROR = "llm_error"
 
 

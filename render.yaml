@@ -29,6 +29,16 @@ services:
       - key: LLM_REASONING_EFFORT
         value: medium
 
+      # LLM Rate Limiting
+      - key: LLM_RATE_LIMIT_ENABLED
+        value: "true"
+      - key: LLM_RATE_LIMIT_REQUESTS
+        value: "10"
+      - key: LLM_RATE_LIMIT_GLOBAL_REQUESTS
+        value: "60"
+      - key: LLM_RATE_LIMIT_WINDOW_SECONDS
+        value: "60"
+
       # App defaults
       - key: DEFAULT_SQL_DIALECT
         value: postgres

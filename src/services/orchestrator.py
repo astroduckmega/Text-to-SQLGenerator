@@ -20,6 +20,7 @@ from src.models.contracts import (
 from src.observability.langfuse import LangfuseTracer
 from src.services.cache_service import CacheService, build_cache_key
 from src.services.guardrails import run_pre_generation_guardrails
+from src.services.rate_limiter import RateLimiter
 from src.services.llm_client import (
     LLMProvider,
     LLMProviderError,
@@ -61,11 +62,16 @@ class TextToSQLOrchestrator:
         llm_provider: LLMProvider | None = None,
         cache_service: CacheService | None = None,
         tracer: LangfuseTracer | None = None,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self._settings = settings
         self._llm = llm_provider or build_llm_provider(settings)
         self._cache = cache_service or CacheService(settings)
         self._tracer = tracer or LangfuseTracer(settings)
+        self._rate_limiter = rate_limiter or RateLimiter(
+            settings,
+            redis_client=self._cache._get_client(),
+        )
         self._system_prompt = load_system_prompt(settings)
 
     def _safe_error(
@@ -262,6 +268,33 @@ class TextToSQLOrchestrator:
                     )
                     root_span.update(output={"status": res.status.value, "cache_status": "hit"})
                     return res
+
+                # 4b. Rate limit check (only on cache misses before calling the LLM API)
+                with self._tracer.start_observation("rate-limit-check", as_type="span") as rl_obs:
+                    rl_result = self._rate_limiter.allow_request(session_id=session_id)
+                    rl_obs.update(
+                        output={
+                            "allowed": rl_result.allowed,
+                            "scope": rl_result.scope,
+                            "backend": rl_result.backend,
+                            "retry_after_seconds": rl_result.retry_after_seconds,
+                        }
+                    )
+                    if not rl_result.allowed:
+                        res = self._safe_error(
+                            request_id=request_id,
+                            status=InternalStatus.RATE_LIMITED,
+                            explanation=(
+                                f"Rate limit reached ({rl_result.scope} limit). "
+                                f"Please wait {rl_result.retry_after_seconds} seconds and try again."
+                            ),
+                            start_time=start_time,
+                            cache_status=cache_status,
+                            validation_errors=[f"rate_limited_{rl_result.scope}"],
+                            trace_id=trace_id,
+                        )
+                        root_span.update(output={"status": res.status.value, "rate_limit_scope": rl_result.scope})
+                        return res
 
                 # 5. LLM generation
                 user_prompt = build_user_prompt(request)

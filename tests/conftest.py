@@ -78,6 +78,17 @@ class FakeRedis:
         self.deleted_keys.append(key)
         return 1 if self.store.pop(key, None) is not None else 0
 
+    def incr(self, key: str) -> int:
+        if self.fail_get:
+            raise ConnectionError("Redis unavailable")
+        current = int(self.store.get(key, "0")) + 1
+        self.store[key] = str(current)
+        return current
+
+    def expire(self, key: str, seconds: int) -> bool:
+        del key, seconds
+        return True
+
 
 @pytest.fixture
 def test_settings() -> Settings:

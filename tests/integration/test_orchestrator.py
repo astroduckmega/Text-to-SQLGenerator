@@ -129,7 +129,8 @@ def test_invalid_sql_column_is_rejected_and_not_cached(test_settings: Settings) 
     )
     assert res.status == InternalStatus.VALIDATION_FAILED
     assert res.response.sql_query == ""
-    assert len(redis.store) == 0  # Must NOT cache failed validation
+    cache_keys = [k for k in redis.store if not k.startswith("text2sql:rl:")]
+    assert len(cache_keys) == 0  # Must NOT cache failed validation
 
 
 def test_llm_error_is_handled_safely_and_not_cached(test_settings: Settings) -> None:
@@ -150,4 +151,5 @@ def test_llm_error_is_handled_safely_and_not_cached(test_settings: Settings) -> 
     )
     assert res.status == InternalStatus.LLM_ERROR
     assert res.response.sql_query == ""
-    assert len(redis.store) == 0
+    cache_keys = [k for k in redis.store if not k.startswith("text2sql:rl:")]
+    assert len(cache_keys) == 0

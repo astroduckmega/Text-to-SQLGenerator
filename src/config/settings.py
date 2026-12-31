@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_reasoning_effort: Literal["low", "medium", "high"] = Field(default="medium")
 
+    # LLM rate limiting (applied on cache misses before calling the LLM API)
+    llm_rate_limit_enabled: bool = Field(default=True)
+    llm_rate_limit_requests: int = Field(default=10, ge=1, le=1000)
+    llm_rate_limit_global_requests: int = Field(default=60, ge=1, le=10000)
+    llm_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+
     # Application defaults
     default_sql_dialect: str = Field(default="postgres")
     prompt_version: str = Field(default="text_to_sql_v1")

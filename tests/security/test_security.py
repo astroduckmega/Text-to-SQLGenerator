@@ -69,7 +69,8 @@ def test_multi_statement_model_output_is_rejected(test_settings: Settings) -> No
     )
     assert res.status == InternalStatus.VALIDATION_FAILED
     assert res.response.sql_query == ""
-    assert len(redis.store) == 0
+    cache_keys = [k for k in redis.store if not k.startswith("text2sql:rl:")]
+    assert len(cache_keys) == 0
 
 
 def test_oversized_question_is_rejected(test_settings: Settings) -> None:

@@ -1,13 +1,16 @@
-# Text-to-SQL Generator — Project Blueprint
+# Text-to-SQL Generator
 
-## 1. Project goal
+A guarded, observable Generative AI application that converts natural-language questions into validated, read-only SQL queries strictly grounded in a user-supplied database schema.
 
-Build a Generative AI application that accepts:
+---
 
-1. A database schema/context explicitly supplied by the user.
+## 1. Overview
+
+The **Text-to-SQL Generator** accepts two explicit inputs from the user:
+1. A database schema / context (for example, `Table users(id, name, age, city)` or `CREATE TABLE ...` statements).
 2. A natural-language question about that schema.
 
-It returns a structured result containing:
+It returns a strict, four-field JSON contract:
 
 ```json
 {
@@ -18,161 +21,179 @@ It returns a structured result containing:
 }
 ```
 
-The application must not invent tables, columns, relationships, data types, date fields, or business definitions that are absent from the supplied context. If the schema or intent is insufficient, it must say so safely instead of guessing.
+The application is **generation-only** — it never connects to or executes queries against a database. It is powered by **Groq** (`openai/gpt-oss-120b`), validated independently with **SQLGlot**, cached and rate-limited with **Upstash Redis**, traced with **Langfuse (US Cloud)**, and served via **Streamlit on Render**.
 
-This blueprint follows the attached **Text-to-SQL Generator** brief. It preserves its required response fields and its three key test expectations: clear request + schema, missing schema details, and ambiguous terms such as “recent”.
+---
 
-## 2. Recommended technology choices
+## 2. Problem Statement
 
-| Area | Choice | Responsibility |
+Business users and analysts often understand what data exists in their tables and what question they want to answer, without knowing SQL syntax or dialect quirks. Naive LLM-based Text-to-SQL tools introduce serious reliability and safety risks:
+
+- **Schema hallucination** — inventing tables, columns, relationships, or data types not present in the schema.
+- **Silent guessing on ambiguity** — translating vague terms like `"recent"`, `"active"`, or `"top"` into arbitrary filters (e.g., last 7 or 30 days).
+- **Unsafe SQL generation** — producing DDL/DML (`DROP`, `DELETE`, `UPDATE`, `INSERT`) or multi-statement SQL injection payloads.
+- **Unbounded API usage & latency** — calling the LLM repeatedly for identical requests without caching or rate limiting.
+- **Lack of observability** — no structured traces showing which pipeline stage failed, token consumption, or cache effectiveness.
+
+---
+
+## 3. Project Objectives
+
+1. **Ground strictly in supplied context** — Use only tables, columns, relationships, and business definitions provided by the user.
+2. **Refuse to guess** — Detect missing schema elements, undefined business terms, out-of-scope requests, and prompt injections before calling the LLM; return an empty `sql_query` with clear `Unclear: ...` items.
+3. **Guarantee output structure** — Enforce the exact four-field Pydantic JSON contract with strict types and no extra keys.
+4. **Validate independently** — Parse every generated query using SQLGlot for the selected dialect, allow only a single read-only statement (`SELECT` or read-only CTEs), and verify every table/column against the parsed schema.
+5. **Optimize cost & protect quotas** — Cache validated results in Redis (SHA-256 keyed) and enforce per-session + global LLM API rate limits on cache misses.
+6. **Observe every stage safely** — Trace requests, latency, cache hits/misses, rate-limit decisions, and token usage in Langfuse with content redaction enabled by default (`LANGFUSE_CAPTURE_CONTENT=false`).
+7. **Degrade gracefully** — Remain usable if Redis or Langfuse is temporarily unavailable, without exposing secrets or stack traces.
+
+---
+
+## 4. Workflow & Architecture
+
+```mermaid
+flowchart TD
+    UI["Streamlit UI (app.py)"] --> InputVal["1. Input Validation<br/>(size, empty checks, dialect)"]
+    InputVal --> SchemaParse["2. Schema Normalization<br/>(schema_parser.py)"]
+    SchemaParse --> Guard["3. Pre-LLM Guardrails<br/>(injection, scope, DDL/DML, ambiguity, missing schema)"]
+    Guard -->|Blocked / Unclear| SafeResp["Safe Structured Response<br/>(sql_query = '')"]
+    Guard -->|Allowed| CacheLookup["4. Redis Cache Lookup<br/>(SHA-256 key)"]
+    CacheLookup -->|HIT| ReturnCached["Return Validated Cached Result"]
+    CacheLookup -->|MISS| RateLimit["5. LLM Rate Limiter<br/>(per-session & global via Redis / memory fallback)"]
+    RateLimit -->|Limit Exceeded| RateLimitedResp["Safe Rate-Limited Response<br/>(retry-after seconds)"]
+    RateLimit -->|Allowed| LLM["6. Groq LLM Adapter<br/>(openai/gpt-oss-120b, strict JSON schema)"]
+    LLM --> Parse["7. Pydantic Contract Check<br/>(max 1 bounded repair attempt)"]
+    Parse --> SQLVal["8. SQLGlot AST & Schema Validator<br/>(single read-only statement + table/column check)"]
+    SQLVal -->|Invalid| SafeFail["Safe Failure (not cached)"]
+    SQLVal -->|Valid| CacheWrite["9. Store Validated Result in Redis"]
+    CacheWrite --> Final["Render Result in Streamlit"]
+```
+
+Every stage executes inside a top-level **Langfuse** trace (`text-to-sql-request`) with child observations (`input-validation`, `schema-normalization`, `guardrail-check`, `redis-cache-lookup`, `rate-limit-check`, `llm-generation`, `response-parsing`, `sql-validation`, and `cache-write`).
+
+---
+
+## 5. Technologies & Tools Used
+
+| Layer | Technology | Role |
 |---|---|---|
-| UI | Streamlit | Schema input, question input, SQL result, explanation, validation feedback |
-| Language | Python 3.11+ | Application implementation |
-| Request/response validation | Pydantic | Typed input and exact output contract |
-| LLM integration | Provider adapter | Keep model vendor replaceable; use structured output / JSON mode where available |
-| SQL parsing | SQLGlot | Parse generated SQL using the selected SQL dialect and inspect its AST |
-| Cache | Redis | Reuse previously validated results for identical requests |
-| Observability | Langfuse Python SDK | Trace requests, observations, model generations, latency, token usage, errors |
-| Evaluation | pytest + an evaluation runner | Functional, SQL-validity, quality, and regression tests |
-| Configuration | Environment variables / `.env` locally | Keys, model, dialect defaults, Redis and Langfuse settings |
+| **UI** | Streamlit | Form-based input, dialect selector, SQL display, cache badge, JSON viewer |
+| **Language & Runtime** | Python 3.12+ | Core application runtime (pinned to `3.12.8` on Render) |
+| **LLM Provider & Model** | Groq API (`openai/gpt-oss-120b`) | Structured JSON generation behind a provider-neutral adapter |
+| **Validation & Contracts** | Pydantic v2 & `pydantic-settings` | Strict 4-field response contract and environment configuration |
+| **SQL Parsing** | SQLGlot | Dialect-aware AST parsing, read-only enforcement, table/column verification |
+| **Caching & Rate Limiting** | Redis / Upstash Redis (TLS `rediss://`) | Shared result cache and atomic fixed-window LLM rate limiting (with in-memory fallback) |
+| **Observability** | Langfuse Python SDK (v5 / OTEL, US Cloud) | Request traces, stage spans, token usage, latency, redacted diagnostics |
+| **Hosting / Deployment** | Render (Native Python Blueprint) | Managed web service via `render.yaml` and `/_stcore/health` |
+| **Testing & Evaluation** | `pytest` + custom golden runner | Unit, integration, security tests, and 12-case evaluation suite |
 
-Keep the LLM provider behind a small interface. Do not couple the application to a particular model vendor or model name in the core orchestration code.
+---
 
-## 3. Application flow
+## 6. Installation & Execution Instructions
 
-```text
-Streamlit UI
-    |
-    v
-Input validation (schema + question + dialect)
-    |
-    v
-Guardrail: scope, prompt-injection and schema-sufficiency checks
-    |
-    +---- blocked / insufficient / ambiguous ----> Safe structured response
-    |
-    v
-Normalize request + build cache key
-    |
-    v
-Redis lookup
-    |                         \
-    | hit                      \ miss
-    v                            v
-Return cached result        LLM provider adapter
-                                 |
-                                 v
-                         Parse structured JSON
-                                 |
-                                 v
-                         Pydantic contract check
-                                 |
-                                 v
-                         SQLGlot + schema checks
-                                 |
-                   invalid / unsupported SQL? --+--> Safe failure; do not cache
-                                 |
-                                 v
-                         Store validated result in Redis
-                                 |
-                                 v
-                         Render result in Streamlit
+### Prerequisites
+- Python **3.11+** (3.12 recommended for deployment parity)
+- A **Groq API key**
+- *(Optional locally)* Docker or an **Upstash Redis** database (`rediss://...`)
+- *(Optional)* A **Langfuse** project (Public Key, Secret Key, Base URL)
 
-Every request is traced in Langfuse. Cache hits, guardrail decisions,
-model generation, parsing, validation, and errors are recorded as observations.
+### Local Setup
+
+```powershell
+# 1. Clone the repository
+git clone https://github.com/<your-user>/<your-repo>.git
+cd LAE_phase1_project
+
+# 2. Create and activate a virtual environment
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# 3. Install dependencies
+pip install -r requirements.txt
+
+# 4. Configure environment variables
+Copy-Item .env.example .env
+# Edit .env and set GROQ_API_KEY (and optionally REDIS_URL / Langfuse keys)
 ```
 
-## 4. Core product rules
+### Key Environment Variables
 
-1. **Use only supplied context.** No hidden database introspection and no assumed schema.
-2. **No guessing.** “Recent”, “active”, “top”, “best”, “nearby”, or similar terms need a definition if the supplied context does not define them.
-3. **Clarify safely.** For an unresolved request, return an empty `sql_query` and explain exactly what is missing. Put unresolved items in `conditions_applied` as clearly labelled `Unclear: ...` entries when relevant.
-4. **Preserve the output contract.** The final response contains exactly `sql_query`, `explanation`, `tables_used`, and `conditions_applied`.
-5. **Generate, do not execute.** The MVP displays SQL only. It must not connect to or execute statements against the user's database.
-6. **Read-only policy.** As a product safety policy for this reporting-focused MVP, accept only a single read-only query (`SELECT`, including supported read-only CTEs). Reject DDL, DML, stored procedure calls, multi-statement output, and other side-effecting SQL.
-7. **Validate before caching.** Only schema-consistent, syntactically valid, policy-compliant outputs may be cached.
-8. **Degrade gracefully.** If Redis or Langfuse is unavailable, core generation should still work where possible; record a local warning and never expose credentials.
+| Variable | Default | Description |
+|---|---|---|
+| `GROQ_API_KEY` | *(required)* | Groq API key for live generation |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | Model identifier on Groq |
+| `LLM_RATE_LIMIT_ENABLED` | `true` | Enable/disable LLM API rate limiting |
+| `LLM_RATE_LIMIT_REQUESTS` | `10` | Max uncached LLM calls per session per window |
+| `LLM_RATE_LIMIT_GLOBAL_REQUESTS` | `60` | Max uncached LLM calls globally per window |
+| `LLM_RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate-limit window duration in seconds |
+| `REDIS_ENABLED` | `true` | Enable Redis caching |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis URL (`rediss://...` for Upstash TLS) |
+| `REDIS_CACHE_TTL_SECONDS` | `3600` | TTL for cached validated SQL responses |
+| `REDIS_SOCKET_TIMEOUT_SECONDS` | `2.0` (`5.0` on Render) | Redis socket & connect timeout |
+| `LANGFUSE_ENABLED` | `false` | Enable Langfuse tracing |
+| `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` | Langfuse host (`https://us.cloud.langfuse.com` for US) |
+| `LANGFUSE_CAPTURE_CONTENT` | `false` | Keep `false` to redact raw schemas/questions/SQL in traces |
 
-## 5. Suggested repository layout
+### Running the App
 
-```text
-text-to-sql-generator/
-├── app.py                         # Streamlit entry point
-├── src/
-│   ├── config/settings.py         # Environment-backed settings
-│   ├── models/contracts.py        # Pydantic input/output models
-│   ├── services/orchestrator.py   # Main request workflow
-│   ├── services/schema_parser.py  # Parse/normalize supplied schema
-│   ├── services/guardrails.py     # Scope, ambiguity, and safety checks
-│   ├── services/llm_client.py     # Provider-neutral LLM adapter
-│   ├── services/sql_validator.py  # SQLGlot and schema validation
-│   ├── services/cache_service.py  # Redis cache abstraction
-│   └── observability/langfuse.py  # Langfuse client and trace helpers
-├── prompts/
-│   └── text_to_sql_v1.md          # Versioned system prompt
-├── evaluation/
-│   ├── cases.jsonl               # Golden evaluation examples
-│   └── run_evaluation.py         # Offline evaluation runner
-├── tests/
-│   ├── unit/
-│   ├── integration/
-│   └── security/
-├── docs/                          # This project blueprint
-├── .env.example
-├── .gitignore
-├── requirements.txt
-└── README.md
+```powershell
+# Optional: start local Redis with Docker
+docker run -d --name text2sql-redis -p 6379:6379 redis:7-alpine
+
+# Start the Streamlit UI
+streamlit run app.py
 ```
 
-## 6. Implementation sequence
+### Running Tests & Evaluation
 
-Follow the phases in [`docs/02_IMPLEMENTATION_PLAN.md`](docs/02_IMPLEMENTATION_PLAN.md). Build a thin end-to-end vertical slice first, then add quality controls and platform components.
+```powershell
+# Unit, integration, and security tests
+python -m pytest -v
 
-## 7. Local development setup (planned)
+# Offline guardrail evaluation (no LLM API call)
+python -m evaluation.run_evaluation --offline-guardrails-only
 
-1. Install Python 3.11 or newer and create a virtual environment.
-2. Install the pinned dependencies from `requirements.txt`.
-3. Start Redis locally (for example, with Docker) or point `REDIS_URL` to a managed Redis instance.
-4. Create a Langfuse project and place its keys in environment variables.
-5. Configure the LLM provider, model, and SQL dialect.
-6. Run the Streamlit app with `streamlit run app.py`.
-7. Run unit and integration tests with `pytest`.
-8. Run the offline evaluation set before changing the model or prompt.
+# Full golden evaluation against live Groq
+python -m evaluation.run_evaluation
+```
 
-The implementation should include a `.env.example` with variable names only. Never commit `.env`, API keys, database credentials, or real customer schema examples.
+### Deployment (Render + Upstash + Langfuse)
+1. Push the repository to GitHub (`.env` and `.venv` are excluded via `.gitignore`).
+2. Create a Redis database in **Upstash** and copy the TLS `rediss://` URL (default read/write token).
+3. In **Render Dashboard → New → Blueprint**, connect the repo — Render automatically reads [render.yaml](render.yaml), [.python-version](.python-version), and [.streamlit/config.toml](.streamlit/config.toml).
+4. Provide the four secret env vars in Render (`GROQ_API_KEY`, `REDIS_URL`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`).
 
-## 8. Definition of done
+---
 
-- [ ] User can enter a schema and natural-language request in Streamlit.
-- [ ] Output always conforms to the required four-field JSON contract.
-- [ ] Missing schema details and ambiguous business terms are not guessed.
-- [ ] SQL is parsed for the selected dialect and checked against supplied tables/columns.
-- [ ] Unsafe, multi-statement, or non-read-only SQL is rejected.
-- [ ] Langfuse traces show the important stages, errors, latency, and token usage when provided by the model API.
-- [ ] Redis returns a validated cached result for the same normalized request and does not serve stale results after relevant inputs change.
-- [ ] Evaluation covers the supplied examples plus edge cases and regression cases.
-- [ ] Tests confirm cache hits, cache misses, Redis outage behaviour, guardrails, and malformed model output.
-- [ ] No generated SQL is executed by the application.
+## 7. Key Features & Implementation Details
 
-## 9. Further design notes
+- **Repository Layout**
+  ```text
+  ├── app.py                         # Streamlit UI entry point
+  ├── render.yaml                    # Render Native Python Blueprint
+  ├── .python-version                # Pins Python 3.12.8 for cloud builds
+  ├── .streamlit/config.toml         # Headless reverse-proxy Streamlit config
+  ├── prompts/text_to_sql_v1.md      # Versioned system prompt
+  ├── src/
+  │   ├── config/settings.py         # Pydantic environment settings
+  │   ├── models/contracts.py        # Strict input/output models & statuses
+  │   ├── services/
+  │   │   ├── orchestrator.py        # End-to-end single-request pipeline
+  │   │   ├── schema_parser.py       # Inline Table(...) & CREATE TABLE(...) parser
+  │   │   ├── guardrails.py          # Scope, injection, ambiguity & policy checks
+  │   │   ├── llm_client.py          # Provider-neutral adapter + GroqLLMClient
+  │   │   ├── rate_limiter.py        # Redis + in-memory LLM rate limiter
+  │   │   ├── sql_validator.py       # SQLGlot AST & schema validator
+  │   │   └── cache_service.py       # Redis cache + SHA-256 key builder
+  │   └── observability/langfuse.py  # OTEL Langfuse wrapper with redaction
+  ├── evaluation/                    # Golden dataset (cases.jsonl) & runner
+  └── tests/                         # Unit, integration, and security tests
+  ```
 
-- [Architecture](docs/01_ARCHITECTURE.md)
-- [Implementation plan](docs/02_IMPLEMENTATION_PLAN.md)
-- [Prompt and output contract](docs/03_PROMPT_AND_OUTPUT_CONTRACT.md)
-- [Guardrails](docs/04_GUARDRAILS.md)
-- [Langfuse observability](docs/05_LANGFUSE_OBSERVABILITY.md)
-- [Evaluation strategy](docs/06_EVALUATION.md)
-- [Redis caching](docs/07_REDIS_CACHING.md)
-- [Streamlit UI](docs/08_STREAMLIT_UI.md)
-- [Test plan](docs/09_TEST_PLAN.md)
-
-## 10. Official technical references
-
-- [Langfuse Python SDK overview](https://langfuse.com/docs/observability/sdk/overview)
-- [Langfuse Python API reference](https://python.reference.langfuse.com/langfuse)
-- [Streamlit caching and state](https://docs.streamlit.io/develop/concepts/architecture/caching)
-- [Streamlit session state](https://docs.streamlit.io/develop/concepts/architecture/session-state)
-- [SQLGlot documentation](https://sqlglot.com/sqlglot.html)
-- [Redis documentation](https://redis.io/docs/latest/)
-
-Check package compatibility and current API signatures at implementation time. In particular, use the current Langfuse SDK documentation rather than copying deprecated tracing examples from older tutorials.
+- **Schema Parser (`src/services/schema_parser.py`)** — Supports `Table users(id, name, age, city)`, multiline `CREATE TABLE (...)` with balanced-parenthesis parsing (handling nested `REFERENCES` and `NUMERIC(10, 2)`), plus explicit `Definition:` and `Relationship:` annotations so user-defined business rules are respected.
+- **Guardrails (`src/services/guardrails.py`)** — Blocks prompt injection, out-of-scope requests, destructive SQL intent (`DROP`, `DELETE`, `INSERT`, `UPDATE`, `ALTER`, `TRUNCATE`), undefined business terms (`recent`, `active`, `best`, `high value`, etc. unless defined in the context), and obviously missing columns/tables before any LLM call is made.
+- **Provider-Neutral Groq Adapter (`src/services/llm_client.py`)** — Uses Groq `openai/gpt-oss-120b` with strict `json_schema` structured outputs (and safe fallback to `json_object`), delimited prompt framing, bounded repair (at most 1 attempt for malformed JSON), and user-safe error mapping.
+- **Independent SQL Validator (`src/services/sql_validator.py`)** — Parses generated SQL with SQLGlot in the selected dialect (`postgres`, `mysql`, `sqlite`, `bigquery`), rejects multi-statement and non-read-only queries, supports read-only CTEs, validates every referenced table and column against the supplied schema, and synchronizes `tables_used` deterministically.
+- **SHA-256 Redis Cache (`src/services/cache_service.py`)** — Keys include canonical schema, normalized question, dialect, model ID, prompt version, response schema version, temperature, and reasoning effort. Only fully validated SQL responses are cached; corrupt entries are deleted automatically. Uses `retry_on_timeout=True` and `health_check_interval=30` for reliable serverless TLS connections on Upstash.
+- **LLM API Rate Limiter (`src/services/rate_limiter.py`)** — Runs **only on cache misses** right before calling Groq (so cache hits and guardrail blocks never burn quota). Enforces both per-session (`LLM_RATE_LIMIT_REQUESTS`) and global (`LLM_RATE_LIMIT_GLOBAL_REQUESTS`) limits per window (`LLM_RATE_LIMIT_WINDOW_SECONDS`), using atomic Redis `INCR`/`EXPIRE` counters with automatic fallback to a thread-safe in-memory sliding window when Redis is disabled or unavailable.
+- **Observability (`src/observability/langfuse.py`)** — Uses Langfuse's OpenTelemetry API (`start_as_current_observation` / `propagate_attributes`) to record stage outcomes, cache status, rate-limit decisions, latency, and token usage while redacting raw user content by default.
